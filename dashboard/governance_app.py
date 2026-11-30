@@ -137,6 +137,16 @@ def summary_table(df) -> dash_table.DataTable:
 # ---------------------------------------------------------------------------
 # Layout (a function: every page load reads the newest Gold file)
 # ---------------------------------------------------------------------------
+def _quarantine_subtitle(c: dict) -> str:
+    """Where the rejected rows are and which sources they come from."""
+    if not c["quarantine_tracked"]:
+        return "Not computed by this Gold run"
+    if not c["quarantined"]:
+        return "Rejected rows kept for review in datalake_silver/_quarantine/ (none)"
+    parts = ", ".join(f"{t.replace('_', ' ')} {n:,}" for t, n in sorted(c["quarantine_by_topic"].items()))
+    return f"Rejected by Silver, kept for review in datalake_silver/_quarantine/ ({parts})"
+
+
 def serve_layout():
     df, ts, name = load_governance()
     c = gov_summary_cards(df)
@@ -163,11 +173,14 @@ def serve_layout():
             row([
                 col(ui.kpi_card("KPIs passing", f"{c['ok']} / {c['graded']}",
                                 f"KPIs with a threshold that pass it ({c['info']} more are informational)",
-                                theme.GREEN), "col-md-4"),
+                                theme.GREEN), "col-md-3"),
                 col(ui.kpi_card("KPI warnings", str(c["warn"]), "Above threshold, need attention",
-                                theme.AMBER if c["warn"] else theme.GREEN), "col-md-4"),
+                                theme.AMBER if c["warn"] else theme.GREEN), "col-md-3"),
                 col(ui.kpi_card("KPI failures", str(c["fail"]), "Broken data contract (pipeline blockers)",
-                                theme.VERMILLION if c["fail"] else theme.GREEN), "col-md-4"),
+                                theme.VERMILLION if c["fail"] else theme.GREEN), "col-md-3"),
+                col(ui.kpi_card("Quarantined records", f"{c['quarantined']:,}" if c["quarantine_tracked"] else "-",
+                                _quarantine_subtitle(c), theme.AMBER if c["quarantined"] else theme.GREEN),
+                    "col-md-3"),
             ]),
             row([
                 col(ui.chart_card("Null rate by field",

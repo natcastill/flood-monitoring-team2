@@ -28,6 +28,7 @@ def main() -> None:
         for f in glob.glob(os.path.join(SILVER_DIR, "*.parquet")):
             os.remove(f)
         shutil.rmtree(os.path.join(SILVER_DIR, "_registry"), ignore_errors=True)
+        shutil.rmtree(os.path.join(SILVER_DIR, "_quarantine"), ignore_errors=True)
         manifest = Path(SILVER_DIR) / "_manifest.jsonl"
         if manifest.exists():
             manifest.unlink()

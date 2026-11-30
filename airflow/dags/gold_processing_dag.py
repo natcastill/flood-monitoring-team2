@@ -30,7 +30,7 @@ logger = logging.getLogger(__name__)
 TOPICS = ("nws_observations", "nws_alerts", "daily_precipitation", "flood_events")
 KEEP_GOLD_RUNS = int(os.getenv("GOLD_KEEP_RUNS", "48"))   # 2 days of hourly runs
 GOV_GROUPS = {"completeness", "volume", "uniqueness", "validity", "text", "timeliness", "accuracy"}
-STORY_SECTIONS = {"headline", "severity_distribution", "trend", "seasonality", "county_history",
+STORY_SECTIONS = {"headline", "severity_distribution", "trend", "seasonality", "county_history", "recent_events",
                   "category_breakdown", "source_comparison", "keywords", "keyword_severity",
                   "current_rainfall", "rain_climatology", "alerts", "flood_risk_index", "fri_backtest",
                   "narrative"}

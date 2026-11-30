@@ -5,6 +5,9 @@ discover_unprocessed_bronze    Bronze files not yet listed in datalake_silver/_m
 transform_and_persist_silver   preprocessing (flood_monitor.preprocessing) -> one Parquet per topic:
     datalake_silver/<topic>_<YYYYMMDD_HHMMSS>_from_<bronze stem>.parquet
     topics: nws_observations, nws_alerts, daily_precipitation, flood_events
+    rejected rows -> datalake_silver/_quarantine/<topic>_<ts>_from_<bronze stem>.parquet
+backfill_quarantine_once       final project: one-time replay that stores in the quarantine the rows
+                               rejected before the quarantine existed (marker _backfill_done.json)
 Traceability: the Bronze file name is in the Parquet file name, in the column
 bronze_source_file and in the Parquet key-value metadata; the manifest lists every
 Bronze file processed, what it produced and its data-quality counters (used by Gold).
@@ -19,7 +22,7 @@ from airflow.decorators import dag, task
 from airflow.sensors.filesystem import FileSensor
 
 from flood_monitor.config import BRONZE_DIR, SILVER_DIR
-from flood_monitor.silver import process_bronze_file, processed_bronze_files
+from flood_monitor.silver import backfill_quarantine, process_bronze_file, processed_bronze_files
 
 logger = logging.getLogger(__name__)
 
@@ -76,9 +79,14 @@ def silver_flood_processing():
             generated.extend(process_bronze_file(b_path, SILVER_DIR))
         return generated
 
+    @task
+    def backfill_quarantine_once() -> dict:
+        """Store the rows rejected by earlier Silver runs (only the first time; then a no-op)."""
+        return backfill_quarantine(BRONZE_DIR, SILVER_DIR)
+
     unprocessed_list = discover_unprocessed_bronze()
     wait_for_bronze_file >> unprocessed_list
-    transform_and_persist_silver(unprocessed_list)
+    backfill_quarantine_once() >> transform_and_persist_silver(unprocessed_list)
 
 
 silver_flood_processing()

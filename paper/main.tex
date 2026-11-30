@@ -1,0 +1,241 @@
+%------------------
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts                         % Enable \thanks
+\usepackage{cite}                                    % Numeric citations
+\usepackage[cmex10]{amsmath}                         % Math
+\usepackage{amssymb}                                  % Math symbols
+\usepackage{graphicx}                                % Include figures
+\usepackage{hyperref}                                % Clickable links
+\usepackage{enumitem}                                % Customized lists
+\usepackage{tikz}                                    % Diagrams and drawings
+\usepackage{booktabs}                                % Clean table rules
+\usepackage{array}                                   % Column widths in tables
+\usepackage{url}
+
+\hypersetup{colorlinks=true, linkcolor=black, citecolor=black, urlcolor=blue}
+
+\title{\LARGE \bf Is Today Unusual? A Reproducible Medallion Pipeline\\ for Flood Monitoring in Texas}
+
+\author{\IEEEauthorblockN{Oscar~Dur\'an}
+    \IEEEauthorblockA{Systems Engineering Program\\
+    Universidad Distrital\\
+    Francisco Jos\'e de Caldas\\
+    Bogot\'a, Colombia\\
+    Student ID: 20212020080}
+    \and
+    \IEEEauthorblockN{Laura~Natalia~Pardo}
+    \IEEEauthorblockA{Systems Engineering Program\\
+    Universidad Distrital\\
+    Francisco Jos\'e de Caldas\\
+    Bogot\'a, Colombia\\
+    Student ID: 20221020146}
+    \and
+    \IEEEauthorblockN{Nicol\'as~Romero}
+    \IEEEauthorblockA{Systems Engineering Program\\
+    Universidad Distrital\\
+    Francisco Jos\'e de Caldas\\
+    Bogot\'a, Colombia\\
+    Student ID: 20222020023}
+}
+
+\begin{document}
+\maketitle
+
+%% ------------ Abstract ------------
+\begin{abstract}
+Floods are the deadliest natural hazard in Texas, but the data needed to judge whether today's rain is dangerous is spread across four public sources with different formats, update rhythms and quality problems.
+We built a containerized pipeline that ingests storm reports, daily and hourly rainfall and official flood alerts, cleans and merges them in three data layers, and turns them into a county-level Flood Risk Index and two web dashboards: one that shows whether the data can be trusted and one that tells the user whether today is unusual.
+In an end-to-end run the system processed 39,600 records with no failed quality rule and refreshed the dashboards automatically, and the recalibrated index raises its highest level on only 1.4\,\% of days, of which 42\,\% had a reported flood, against 14\,\% for the first version.
+\end{abstract}
+
+%% ------------ Keywords ------------
+\begin{IEEEkeywords}
+Flood monitoring, data pipeline, medallion architecture, Apache Airflow, PySpark, data quality, dashboards
+\end{IEEEkeywords}
+
+%% ------------ Sections ------------
+\section{Introduction}
+Texas leads the United States in flood deaths. Between 1959 and 2008 the state recorded about three times more flood fatalities than the next state, and more than 90\,\% of them happened when people drove or walked into flood water~\cite{sharif2015}. National studies show the same pattern over a longer period: flash floods kill more people per event than other flood types, and the area around the Balcones Escarpment, the so-called ``Flash Flood Alley'' of central Texas, is one of the most dangerous regions of the country~\cite{ashley2008,han2021}. Because so many deaths are caused by decisions taken minutes before the event, knowing quickly where heavy rain is falling now, how unusual it is for that place and month, and whether an official warning is active has direct value for emergency managers.
+
+The data to answer those questions is public but fragmented. The NOAA Storm Events Database publishes one compressed CSV file per year with every reported flood, its location, deaths and damage, and recompiles old years without notice~\cite{noaa2026}. The Global Historical Climatology Network-Daily (GHCN-Daily) offers long, quality-controlled daily precipitation series per station, but recent values arrive days late~\cite{menne2012}. The National Weather Service (NWS) API offers hourly station observations and flood watches, warnings and advisories in near real time, in GeoJSON with its own units and quality flags~\cite{nws2026}. Gourley et al.\ showed that a useful flood database needs several sources precisely because each one is biased: reports favor high-impact events, gauges miss small basins and witness reports are sparse~\cite{gourley2013}. Their unified database, however, is a research archive, not a system that updates itself and tells a user what is happening today.
+
+On the engineering side, the usual answer to many heterogeneous sources is a data lake organized in layers: raw data is kept unchanged, a cleaned layer applies a fixed schema, and an aggregated layer serves analysis and business intelligence. The lakehouse proposal of Armbrust et al.\ builds this design on open columnar formats such as Apache Parquet~\cite{armbrust2021}, and Apache Spark provides a single engine to transform those files at scale~\cite{zaharia2016}. Workflow orchestrators such as Apache Airflow schedule each step, retry failures and keep a history of every run~\cite{airflow2026}. Data quality is commonly measured along dimensions such as completeness, uniqueness, validity, accuracy and timeliness~\cite{wang1996,batini2009}, and dashboards are recommended to show a small number of well-chosen indicators that the user can read at a glance~\cite{few2006}, with color palettes that remain readable for people with color-vision deficiencies~\cite{okabe2008}. Interactive web dashboards can be written entirely in Python with Plotly Dash~\cite{plotly2024}.
+
+The challenges of combining these pieces for flood monitoring are concrete. The four sources have different formats (CSV, JSON, GeoJSON), different time zones and units, and different update rhythms, from every few minutes for alerts to monthly recompilations for Storm Events. Missing rainfall must not be confused with zero rainfall. Narratives written by forecasters contain encoding errors and boilerplate text. Historical files are revised, so the system must detect changes without downloading everything again. Finally, an indicator that raises too many false alarms is ignored by its users.
+
+This paper presents the Flood Monitoring and Risk System built by Team~2 of the Data Analysis Programming course. Its functional user is a Texas emergency analyst who needs to answer one question: \emph{is today unusual?} Our contributions are: (i) a reproducible Bronze--Silver--Gold pipeline orchestrated by Airflow in Docker that ingests two historical and two incremental sources with watermarks, retries and idempotent writes; (ii) a set of governance indicators that measure the quality of every run; (iii) a Flood Risk Index per county, calibrated with a back-test on 16 years of history; and (iv) two dashboards that read only the aggregated layer and refresh themselves when new data arrives.
+
+\section{Methods and Materials}
+
+\subsection{Scope and functional user}
+The system covers the State of Texas from 2010 to the present. Rainfall is observed at five first-order stations that exist in both GHCN-Daily and the NWS network: Houston (Harris County), Austin (Travis), San Antonio (Bexar), Dallas--Fort Worth (Tarrant) and Corpus Christi (Nueces). This pairing is what makes it possible to compare current rainfall with the history of the same place. We define the current situation as the rainfall of the last day and the last seven days at each station, the flood alerts in effect, and the position of that rainfall in the historical distribution of the same station and month. Six user stories were defined for the functional user: alerts in effect (US1), recent rainfall (US2), comparison with historical percentiles (US3), a risk level per county (US4), freshness and completeness of the data (US5) and the historical context of where, when and how floods happen (US6).
+
+\subsection{Sources and ingestion}
+Table~\ref{tab:sources} summarizes the four sources. All of them are public, need no API key and are U.S.\ Government works in the public domain; the NWS API only requires a User-Agent header, which is read from an environment variable. Storm Events is the only source that is web-scraped: the Bronze job parses the HTML index of the NOAA directory with BeautifulSoup and extracts, for each year, the compile date embedded in the file name. That date is used as a watermark: a yearly file is downloaded only when its compile date changes, and the new watermark is stored only after the file has been read successfully. Alerts are requested incrementally from the start of the last window minus a one-hour overlap, observations with a three-hour overlap, and GHCN-Daily with a 30-day window because recent values are revised. Every request uses a 60-second timeout and up to three attempts with exponential back-off (5\,s and 10\,s), honoring the server's \texttt{Retry-After} header.
+
+\begin{table}[t]
+\centering
+\caption{Data sources of the system (2010--2026), Gold run of 30 November 2026, 22:20 UTC.}
+\label{tab:sources}
+\footnotesize
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{1.65cm}>{\raggedright\arraybackslash}p{1.55cm}>{\raggedright\arraybackslash}p{1.6cm}>{\raggedright\arraybackslash}p{2.05cm}@{}}
+\toprule
+Source & Role, access & Cadence & Records in Silver \\
+\midrule
+NOAA Storm Events & Historical, scraping + CSV.gz & Daily check of compile date & 8,000 flood reports (Flood, Flash Flood, Heavy Rain) \\
+GHCN-Daily & Historical, REST (JSON) & Daily, 30-day window & 30,786 station-days of rainfall \\
+NWS observations & Incremental, REST (GeoJSON) & Hourly, 3-h overlap & 745 hourly and 5-min reports \\
+NWS alerts & Incremental, REST (CAP) & Every 15 min & 69 flood products \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Architecture}
+Fig.~\ref{fig:arch} shows the architecture. Airflow~2.10 runs in Docker Compose with a PostgreSQL metadata database and the LocalExecutor, so one command (\texttt{docker compose up -d --build}) reproduces the same stack on any computer. Three directed acyclic graphs (DAGs), written with the TaskFlow API, implement the layers. The Bronze DAG runs every 15 minutes, extracts each source on its own cadence, validates every payload against the expected fields and writes one raw JSON document per run to \texttt{datalake\_bronze/}. The file name carries the end of the data interval, so re-running an interval overwrites the same file instead of creating a duplicate.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.92\textwidth]{figures/arch.pdf}
+\caption{Architecture of the Flood Monitoring and Risk System. Each layer is an Airflow DAG with its own schedule; the dashboards read only the Gold files.}
+\label{fig:arch}
+\end{figure*}
+
+The Silver DAG uses a file sensor that waits for new Bronze files and transforms them with pandas. It converts every timestamp to UTC and every value to metric units, keeps missing rainfall as \texttt{NULL} with an explicit flag instead of filling it with zero, sets physically impossible values to \texttt{NULL} with a flag, and marks statistical outliers with the interquartile-range rule ($k=3$) and the $z$-score ($|z|>3$) without deleting them, because extreme rainfall and damage are exactly the signal of a flood. Narratives are repaired (replacement characters, encoding errors), cleaned of boilerplate sentences, tokenized and filtered with a domain stop-word list. Each record receives a hash of its content; duplicates are removed inside each batch and across batches by comparing the pair (event identifier, hash) with a registry of what is already in Silver, so an unchanged record is skipped and a changed one is kept as an update. Finally, each topic is written as Snappy-compressed Parquet with a fixed schema. Rows that cannot enter Silver, because a required field is missing, the location is outside Texas or the row violates the schema, are never silently dropped: they are written to a quarantine folder together with the reason, the Bronze file they came from and the whole record, so they can be reviewed and replayed. A record that is rejected again by a later run is stored only once.
+
+The Gold DAG runs every hour. It starts PySpark in local mode inside the Airflow container, reads the whole Silver folder as one DataFrame per topic, and writes two tidy Parquet tables per run. The governance table holds 25 types of key performance indicators (KPIs) in seven quality dimensions (completeness, uniqueness, validity, text quality, accuracy, timeliness and volume), each with its value, threshold and status (\emph{ok}, \emph{warn}, \emph{fail} or \emph{info} when no threshold exists); two of them count the quarantined records by source and reason and warn when more than 1\,\% of a source is rejected. The storytelling table holds the aggregations of the narrative: flood events per county, month and year, the reports of the last twelve months with their coordinates, severity distribution, frequent phrases of the narratives, the comparison of sources, current rainfall percentiles, alerts in effect and the Flood Risk Index. A final task validates both tables: a missing KPI group or section stops the run, except the alerts section, which is legitimately empty when Texas has no flood alert.
+
+\subsection{Source integration and Flood Risk Index}
+The sources are integrated through place and time. Each station is linked to its county, and a county-day is labeled a \emph{flood day} when Storm Events contains at least one flood report for that county on that date. Rainfall is expressed as a percentile of the same station and calendar month, computed only with 2010--2020 data so that the 2021--2026 test period is not used to set thresholds. With $R_{24}$ and $R_{7d}$ the rainfall of the last day and week in millimeters, $P_{24}$ and $P_{7d}$ their percentiles and $A$ the highest NWS alert level in effect for the county (2 = watch, 3 = warning), the index is
+\begin{equation}
+\mathrm{FRI}=\begin{cases}
+\text{HIGH}, & R_{24}\ge 50 \,\lor\, (P_{24}\ge 95 \land P_{7d}\ge 95)\\
+             & \quad \lor\, A=3,\\
+\text{MEDIUM}, & P_{24}\ge 95 \,\lor\, R_{7d}\ge 100 \,\lor\, A=2,\\
+\text{LOW}, & \text{otherwise.}
+\end{cases}
+\label{eq:fri}
+\end{equation}
+The thresholds are parameters of the Gold job. The first version of the index, proposed in Workshop~1, added one level when the county was in the top quartile of flood frequency; because the five station counties are all large cities in that quartile, it was replaced by~(\ref{eq:fri}) after the back-test described in Section~\ref{sec:results}. The index is a decision aid, not a forecast: it says that rainfall is unusual for the place and month, not that a flood will happen.
+
+\subsection{Dashboards}
+Two independent Dash applications read only the newest Gold files. The governance dashboard (port 8050) answers ``can I trust the data right now?'' with eight indicator cards (including the quarantined records), null rates per field, KPI status, volume per source, outlier rates, hours since the last successful pull of each source and a filterable table with every KPI. The storytelling dashboard (port 8051) answers ``is today unusual?'': it opens with four sentences generated by the Gold job, then shows the index of the five counties, the current rainfall percentiles against the 95th-percentile line and the alerts in effect, a map of Texas with the flood reports of the last twelve months colored by severity (or all reports since 2010 per county) and the five stations colored by today's index, and below them the history since 2010. Every user story has at least one visible element. Both apps use the Okabe--Ito palette, with the same three colors for LOW/ok, MEDIUM/warn and HIGH/fail. Every 60 seconds they compare the newest Gold file name with the one on screen and show a banner when a newer run exists.
+
+\subsection{Assumptions and limitations of the design}
+We assume that a report in Storm Events is a good proxy for a real flood, although small floods are often not reported; this makes the false-alarm rates of the index conservative. Five stations do not cover the 254 counties of Texas, so the index is computed only for five urban counties. The NWS API keeps alerts only for a short period, so alerts cannot be back-tested. The system runs on a single machine in Spark local mode, which is enough for the current volume (tens of megabytes) but not for a national scale.
+
+\section{Results \& Discussion}
+\label{sec:results}
+
+\subsection{End-to-end execution}
+We ran the full system from the repository on a student laptop on 30 November 2026. After \texttt{docker compose up}, the three DAGs started on their own schedules (Fig.~\ref{fig:dags}). At 21:30 UTC all Silver runs (43) and Gold runs (11) recorded by Airflow had succeeded; a Silver run takes 3 to 9 seconds and a Gold run between 2.0 and 2.6 minutes. The hourly Gold run at 22:20 UTC, the first one with the quarantine described in Section~II, read 39,600 Silver records from the four sources. With both dashboards open, the hourly Gold run created a new file and the dashboards showed the banner ``A newer Gold run is available'' without being reloaded; the refresh link then loaded the new data. A manual Gold run for an interval that had already run overwrote the same files instead of creating new ones, which confirms that the layer is idempotent, as was shown for Silver in Workshop~2 (a second run over the same Bronze files wrote no rows).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/dags.png}
+\caption{Airflow on 30 November 2026: the Bronze, Silver and Gold DAGs run on their own schedules. The single failed Bronze run is the full Storm Events download interrupted by the NOAA server.}
+\label{fig:dags}
+\end{figure}
+
+One Bronze run failed, and its cause is the main operational finding of the test. A full reload of Storm Events requires 17 yearly files (about 195\,MB compressed), and at the time of the test NOAA listed two compile versions for some years. The NOAA server delivered less than 10\,kB/s, both to the container and to a web browser, so a single file needed 26 to 40 minutes. When the server stopped sending data for more than 60 seconds, the read timeout ended the task with an error instead of leaving it blocked; the partial file was kept with a \texttt{.part} suffix, so it is never mistaken for a complete one, and the watermark did not advance. The other tasks and later runs were not affected. The governance dashboard made the consequence visible: the freshness KPIs of Storm Events and GHCN-Daily changed to \emph{warn} (321 hours since the last successful pull).
+
+\subsection{Data quality}
+Reviewing the Bronze and Silver files of Workshop~2 revealed ten problems that the original design did not anticipate; Table~\ref{tab:quality} shows four of them and their effect. In the end-to-end run, 109 of the 142 KPIs with a threshold passed, 33 raised a warning (mainly timeliness and expected nulls of optional fields) and none failed; 72 more are informational. Required fields had a 0\,\% null rate, and 99.99\,\% of the records satisfied the Silver schema. The duplicate rate before de-duplication was 2.0\,\% overall but 64\,\% for alerts, which the dashboard reports as the worst source; after de-duplication it was 0\,\%. When the quarantine was added, its one-time replay of the earlier Bronze files found three GHCN-Daily station-days without a rainfall value; they were stored with their reason instead of being lost (0.01\,\% of that source), and no observation, alert or storm report was rejected.
+
+\begin{table}[t]
+\centering
+\caption{Examples of data-quality problems found and how they were solved.}
+\label{tab:quality}
+\footnotesize
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{2.75cm}>{\raggedright\arraybackslash}p{2.6cm}>{\raggedright\arraybackslash}p{1.95cm}@{}}
+\toprule
+Problem observed & Solution & Effect \\
+\midrule
+Hourly rainfall null in 100\,\% of NWS rows & Read from the METAR raw message; 5-min reports stay \texttt{NULL} & Null rate in METAR hours 100\,\% $\to$ 0\,\% \\
+Same 7-day alert window downloaded every 15 min & Incremental window with 1-h overlap & 66\,\% duplicates removed at the source \\
+Replacement characters in 1.6\,\% of narratives & Encoding repair and flag & No junk tokens \\
+Episode text repeated in 75\,\% of events & Keywords from the event text only & Mean length 126 $\to$ 31 words \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Flood Risk Index back-test}
+Table~\ref{tab:fri} compares both versions of the index on the 2021--2026 test period (10,696 county-days, 138 of them with a flood report). The hit rate is the share of flood days with an alarm; the false-alarm rate is the share of alarm days without a flood report. The first version raised MEDIUM or HIGH on 11\,\% of the days and nine of every ten alarms were false, which would teach the user to ignore it. With~(\ref{eq:fri}), MEDIUM keeps the sensitivity of the old HIGH (73\,\% of flood days are flagged), and HIGH becomes rare: 1.4\,\% of the days, about five days per county and year, with a flood reported on 42\,\% of them instead of 14\,\%. The price is a lower hit rate at the HIGH level (46\,\%), which is acceptable because MEDIUM still warns about most floods. The back-test is part of every Gold run, so these figures are recomputed when new data arrives.
+
+\begin{table}[t]
+\centering
+\caption{Back-test of the Flood Risk Index, 2021--2026.}
+\label{tab:fri}
+\footnotesize
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Rule & Alarm days & \% days & Hit \% & False al.\ \% \\
+\midrule
+W1: MEDIUM or HIGH & 1,192 & 11.1 & 81.9 & 90.5 \\
+W1: HIGH            &   729 &  6.8 & 73.2 & 86.2 \\
+v2: MEDIUM or HIGH  &   729 &  6.8 & 73.2 & 86.2 \\
+v2: HIGH            &   151 &  1.4 & 45.7 & 58.3 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Dashboards}
+Fig.~\ref{fig:gov}, Fig.~\ref{fig:story} and Fig.~\ref{fig:map} show both dashboards after the end-to-end run. The storytelling dashboard summarizes the history in four generated sentences: Bexar County has the most flood reports since 2010 (322 events, 18.9 per year), May is the peak month, and 80\,\% of the 8,000 events were flash floods; the reports total 432 deaths and USD~49.0 billion of property damage. In the latest run, Nueces County (Corpus Christi) was at HIGH, because 26.2\,mm fell on the latest complete day and 143\,mm in seven days, above the 98th percentile for the month, while no NWS flood alert was in effect. Each card shows the date of the rainfall it uses, because GHCN-Daily publishes values several days late and the latest complete day was 10~November. The map (Fig.~\ref{fig:map}) places the 676 flood reports of the last twelve months of Storm Events (25 July 2025 to 23 July 2026) in 147 of the 254 counties; 54 were severe, and Bexar (44), Dallas (31) and Nueces (25) counties had the most reports, which places the five stations of the index in the areas where floods are reported most often.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.8\textwidth]{figures/gov_top.png}
+\caption{Governance dashboard (port 8050) after the 22:20 UTC Gold run. Every card, including the quarantined records, is computed from the Gold governance table.}
+\label{fig:gov}
+\end{figure*}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.8\textwidth]{figures/sto_top.png}
+\caption{Storytelling dashboard (port 8051): four generated sentences and the Flood Risk Index of the five counties, with the rainfall that explains each level.}
+\label{fig:story}
+\end{figure*}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.8\textwidth]{figures/map.png}
+\caption{Map of the storytelling dashboard: flood reports of the last twelve months colored by severity, the five stations with today's Flood Risk Index (diamonds) and a summary panel. A selector switches to all reports since 2010 per county.}
+\label{fig:map}
+\end{figure*}
+
+\subsection{Automated tests}
+The repository contains 21 \texttt{pytest} tests in five suites, 24 test cases once the per-topic test is expanded (Table~\ref{tab:tests}). They follow one philosophy: each test reproduces a problem that was actually observed in the data, using recorded fixtures (real API responses and a sample Storm Events file) instead of live calls, so they are fast and do not depend on the network. All 24 cases passed; the whole suite runs in about 85 seconds, most of it spent starting Spark for the two Gold tests, which need Java and PySpark as in the Docker image. Integration was verified with the end-to-end run described above, and acceptance with the user-story mapping: every story of the functional user has a visible element in the dashboards.
+
+\begin{table}[t]
+\centering
+\caption{Automated test suites.}
+\label{tab:tests}
+\footnotesize
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{1.75cm}c>{\raggedright\arraybackslash}p{4.95cm}@{}}
+\toprule
+Suite & Tests & What is checked \\
+\midrule
+Configuration & 2 & Four sources, two per role, each with watermark and key \\
+Preprocessing & 10 & Schemas, missing rain not turned into zero, METAR rain, flood-only alerts, idempotent de-duplication, rejected rows quarantined once with their reason \\
+Text & 4 & Encoding repair, boilerplate and stop words, language check \\
+Gold & 2 & Governance and storytelling tables (with quarantine KPIs and recent events) from fixtures \\
+Dashboards & 3 & Cards computed from Gold; both layouts and the map render \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Discussion}
+The results show that the system answers the question of its user with data that it can justify: every number on the screen comes from a Gold table, every Gold table states how good its inputs were, and the index was chosen by comparing rules on years that were not used to calibrate it. The most important limitation is the dependence on external services. The NOAA server throughput makes a full historical reload a task of many hours, and GHCN-Daily delays mean that ``today'' is really the latest complete day. The index covers five urban counties and has a high false-alarm rate even at HIGH (58\,\%), partly because unreported floods count as false alarms.
+
+\section{Conclusions}
+We built a flood monitoring system for Texas that ingests four heterogeneous public sources, cleans and merges them in a Bronze--Silver--Gold pipeline orchestrated by Airflow in Docker, and turns them into a governance dashboard and a storytelling dashboard. The end-to-end test showed that the pipeline runs unattended, that writes are idempotent, that a source outage ends one task cleanly without corrupting data, and that the dashboards follow each new Gold run by themselves. The work was successful because it closes the loop the user needs: it says whether the data can be trusted, how today's rain compares with 16 years of history at the same place and month, and what that means for each county, with an index whose HIGH level is now right four times out of ten instead of one in seven.
+
+Future work should extend the index to more counties by adding stations or gridded radar rainfall, combine it with stream-gauge data, mirror the Storm Events files to avoid the throughput of the NOAA server, and repeat the back-test as new years of reports are published.
+
+\section*{Acknowledgments}
+We thank Eng.~Carlos Andr\'es Sierra, M.Sc., for his guidance in the Data Analysis Programming course. The source code, Docker configuration, tests and reports are available at \url{https://github.com/natcastill/flood-monitoring-team2}.
+
+%% ------------ References ------------
+\bibliographystyle{IEEEtran}
+\bibliography{bibliography}
+
+\end{document}

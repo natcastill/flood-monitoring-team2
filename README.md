@@ -25,13 +25,14 @@ The URLs above are API base endpoints: opening them without parameters returns a
 
 All sources are U.S. Government works (public domain); attribution in `config/sources.yaml`.
 
-## Pipeline status (Workshop 4)
+## Pipeline status (final project)
 | Layer | Status | Where |
 |---|---|---|
 | Bronze (raw JSON) | working: `bronze_flood_ingestion_dag` (every 15 min, incremental alerts, schema-drift checks) | `datalake_bronze/texas_flood_sources_YYYYMMDD_HHMMSS.json` |
 | Silver (clean Parquet) | working: `silver_flood_processing_dag` (FileSensor, every 10 min), preprocessing v0.3 | `datalake_silver/<topic>_YYYYMMDD_HHMMSS_from_<bronze>.parquet` |
+| Quarantine (rejected rows) | working: rows with a missing required field, outside Texas or breaking the Silver schema are stored with their reason (never silently dropped) | `datalake_silver/_quarantine/<topic>_YYYYMMDD_HHMMSS_from_<bronze>.parquet` |
 | Gold (governance + storytelling) | working: `gold_flood_processing_dag` (PySpark local mode, hourly at :20) | `datalake_gold/governance_YYYYMMDD_HHMMSS.parquet`, `datalake_gold/storytelling_YYYYMMDD_HHMMSS.parquet` |
-| Dashboards | working: governance (`localhost:8050`) and storytelling (`localhost:8051`), Plotly Dash, read only the Gold files | `dashboard/` |
+| Dashboards | working: governance (`localhost:8050`, with quarantine card) and storytelling (`localhost:8051`, with a map of recent flood reports), Plotly Dash, read only the Gold files | `dashboard/` |
 
 ## Quick start (fresh clone, end to end)
 1. **Pipeline (Docker):** `docker compose up -d --build`, open http://localhost:8080, trigger the three DAGs
@@ -103,14 +104,15 @@ airflow/dags/          bronze_ingestion_dag.py, silver_processing_dag.py, gold_p
 docker-compose.yml     Airflow 2.10.2 stack (postgres, init, webserver, scheduler, triggerer)
 Dockerfile             Airflow image + requirements-airflow.txt (installed with the Airflow constraints)
 datalake_bronze/       raw JSON per ingestion run (Bronze)
-datalake_silver/       clean Parquet per topic (Silver) + _manifest.jsonl, _registry/
+datalake_silver/       clean Parquet per topic (Silver) + _manifest.jsonl, _registry/, _quarantine/ (rejected rows)
 datalake_gold/         Gold summaries (governance_*, storytelling_*) + _gold_manifest.jsonl
 ingest.py              CLI entry point: --mode historical | incremental | status (stub)
 config/sources.yaml    one entry per source (URL, format, schedule, watermark, license)
 data/raw/              raw landing zone (git-ignored)
 sql/                   schema definitions (draft)
 dashboard/             Plotly Dash apps: governance_app.py (8050), storytelling_app.py (8051),
-                       data_loader.py, components.py, theme.py, assets/ (Bootstrap Flatly CSS, offline)
+                       data_loader.py, components.py, theme.py, assets/ (Bootstrap Flatly CSS and
+                       map outlines in assets/topojson/, both served offline)
 tests/, tests/fixtures/ tests and recorded responses
 notebooks/             01_source_profiling, 02_silver_exploration, 03_data_quality_findings, 04_gold_preview
 scripts/               sample collection (W1), report assets (W2, W3), replay_bronze_to_silver.py
@@ -181,6 +183,14 @@ Two independent Plotly Dash applications on top of the Gold layer (they never re
 | Screenshots (Airflow + both dashboards) | `workshop_4/screenshots/` |
 | Tests | `tests/test_dashboards.py` |
 | Release tag | `v1.0-workshop4` |
+
+## Final project additions
+| Addition | What it does | Where |
+|---|---|---|
+| Quarantine | Silver stores every rejected row with `quarantine_reason`, Bronze file and the whole record as JSON; a record rejected again is stored once. The task `backfill_quarantine_once` of the Silver DAG stores, one time, the rows rejected before the quarantine existed. | `src/flood_monitor/preprocessing.py` (`quarantine`), `src/flood_monitor/silver.py`, `datalake_silver/_quarantine/` |
+| Quarantine KPIs | `records_quarantined` (by topic and reason) and `quarantine_rate` (warn above 1 %) | `src/flood_monitor/gold/governance.py`, card "Quarantined records" on port 8050 |
+| Map of recent events | Gold section `recent_events` (Storm Events reports of the last 12 months with coordinates); map of Texas with the reports colored by severity, or all reports since 2010 per county, and the five stations with today's Flood Risk Index | `src/flood_monitor/gold/storytelling.py`, section "Where did it flood recently?" on port 8051 |
+| Paper (IEEE) | Final paper | `paper/` |
 
 Final end-to-end check: trigger Bronze (`{"force_all": true}`) -> wait for Silver -> trigger Gold -> a banner
 "A newer Gold run is available" appears on both dashboards within a minute -> **Refresh data**.

@@ -1,0 +1,24 @@
+digraph A {
+  graph [rankdir=LR, fontname="Helvetica", nodesep=0.12, ranksep=0.28, margin=0, pad=0.05];
+  node [shape=box, style="rounded,filled", fillcolor="#eef3f8", fontname="Helvetica", fontsize=10, margin="0.08,0.04"];
+  edge [fontname="Helvetica", fontsize=9, color="#555555"];
+  subgraph cluster_src { label="Sources (Texas)"; fontsize=10; fontname="Helvetica-Bold"; style="dashed"; color="#888888";
+    se [label="NOAA Storm Events\nyearly CSV.gz (web scraping)"];
+    gh [label="GHCN-Daily PRCP\nNCEI REST API"];
+    ob [label="NWS observations\nREST API (GeoJSON)"];
+    al [label="NWS flood alerts\nREST API (CAP)"];
+  }
+  subgraph cluster_af { label="Docker Compose: Airflow 2.10 (LocalExecutor) + PostgreSQL"; fontsize=10; fontname="Helvetica-Bold"; style="rounded"; color="#E69F00";
+    br [label="Bronze DAG  (*/15 min)\nextract → validate → persist\nwatermarks, retries, timeouts", fillcolor="#f6e3c6"];
+    sv [label="Silver DAG  (*/10 min)\nFileSensor → pandas\nUTC, NULL flags, IQR/Z, NLP,\nde-dup, fixed schema", fillcolor="#e8e8e8"];
+    gd [label="Gold DAG  (hourly)\nPySpark local mode\nKPIs, aggregations, FRI,\nback-test, validation", fillcolor="#fbe7a6"];
+  }
+  bz [label="datalake_bronze/\nraw JSON per run", shape=cylinder, fillcolor="#ffffff"];
+  sz [label="datalake_silver/\nParquet, 4 topics", shape=cylinder, fillcolor="#ffffff"];
+  gz [label="datalake_gold/\ngovernance + storytelling\nParquet", shape=cylinder, fillcolor="#ffffff"];
+  d1 [label="Governance dashboard\nDash :8050", fillcolor="#cfe3f3"];
+  d2 [label="Storytelling dashboard\nDash :8051", fillcolor="#cfeee3"];
+  se -> br; gh -> br; ob -> br; al -> br;
+  br -> bz -> sv -> sz -> gd -> gz;
+  gz -> d1; gz -> d2;
+}

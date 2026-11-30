@@ -385,6 +385,40 @@ def observation_trust(silver: dict) -> list:
 
 
 # --------------------------------------------------------------------------- entry point
+QUARANTINE_RATE_MAX_PCT = 1.0   # more than 1 % of a topic's records rejected -> warn
+
+
+def quarantine_kpis(spark, silver_dir: str, silver_rows: dict) -> list:
+    """Final project: records stored in datalake_silver/_quarantine/ (rejected by Silver), by topic
+    and reason, and the quarantine rate per topic = quarantined / (quarantined + Silver rows)."""
+    import glob as _glob
+    import pandas as pd
+    import pyarrow.parquet as pq
+    files = sorted(_glob.glob(os.path.join(silver_dir, "_quarantine", "*.parquet")))
+    q = (pd.concat([pq.read_table(f, columns=["topic", "quarantine_reason", "quarantined_at_utc"]).to_pandas()
+                    for f in files], ignore_index=True) if files
+         else pd.DataFrame(columns=["topic", "quarantine_reason", "quarantined_at_utc"]))
+    by_reason = q.groupby(["topic", "quarantine_reason"]).size().reset_index(name="n")
+    reason_rows = [(r.topic, r.quarantine_reason, int(r.n)) for r in by_reason.itertuples()]
+    totals = q.groupby("topic").size().to_dict()
+    rate_rows = [(t, int(totals.get(t, 0)), int(totals.get(t, 0)) + int(silver_rows.get(t, 0))) for t in TOPICS]
+    out = []
+    if reason_rows:
+        rdf = spark.createDataFrame(reason_rows, "topic string, field string, numerator long")
+        out.append(std(rdf.withColumn("value", F.col("numerator").cast("double")),
+                       kpi_group="validity", kpi_name="records_quarantined", period_grain="all",
+                       unit="records", status="info",
+                       note="rows kept in datalake_silver/_quarantine/ for review, by reason"))
+    rate = spark.createDataFrame(rate_rows, "topic string, numerator long, denominator long") \
+                .withColumn("value", F.coalesce(pct(F.col("numerator"), F.col("denominator")), F.lit(0.0)))
+    out.append(std(rate.withColumn("status", F.when(F.col("value") <= QUARANTINE_RATE_MAX_PCT, "ok")
+                                   .otherwise("warn")),
+                   kpi_group="validity", kpi_name="quarantine_rate", period_grain="all", unit="pct",
+                   threshold=QUARANTINE_RATE_MAX_PCT,
+                   note="quarantined / (quarantined + accepted Silver rows)"))
+    return out
+
+
 def build_governance(spark, silver_dir: str, bronze_dir: str, run_ts: datetime | None = None) -> DataFrame:
     run_ts = run_ts or datetime.now(timezone.utc)
     n_files = {t: len(read_topic(spark, silver_dir, t).inputFiles()) for t in TOPICS}   # files Spark read
@@ -399,6 +433,7 @@ def build_governance(spark, silver_dir: str, bronze_dir: str, run_ts: datetime |
         mc = mc.cache()
         parts += duplicates(mc, raw)
     parts += schema_compliance(spark, silver_dir, mc)
+    parts += quarantine_kpis(spark, silver_dir, {t: raw[t].count() for t in TOPICS})
     parts += outliers(silver)
     parts += text_stats(silver)
     parts += ingestion_compliance(spark, bronze_dir, run_ts)

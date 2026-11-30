@@ -149,6 +149,33 @@ def county_history(fe: DataFrame) -> list:
     return out
 
 
+RECENT_DAYS = 365
+
+
+def recent_events(fe: DataFrame) -> list:
+    """Final project: map of recent flood events. Every Storm Events report with coordinates in
+    the last RECENT_DAYS before the newest report (Storm Events is published with months of
+    delay, so the window ends at the newest report, not at today). One row per event:
+    period_start = day, category = event type, value = severity 0-3, label = severity name,
+    count = deaths + injuries, pct = property damage (USD), term = NOAA event id."""
+    newest = fe.agg(F.max(F.to_date("begin_utc")).alias("d")).collect()[0]["d"]
+    if newest is None:
+        return []
+    start = newest - timedelta(days=RECENT_DAYS - 1)
+    casualties = (F.coalesce(F.col("deaths_direct"), F.lit(0)) + F.coalesce(F.col("deaths_indirect"), F.lit(0))
+                  + F.coalesce(F.col("injuries_direct"), F.lit(0)) + F.coalesce(F.col("injuries_indirect"), F.lit(0)))
+    ev = (fe.where(F.col("latitude").isNotNull() & F.col("longitude").isNotNull()
+                   & (F.to_date("begin_utc") >= F.lit(start)))
+            .select(F.to_date("begin_utc").alias("period_start"), "county", "latitude", "longitude",
+                    F.col("event_type").alias("category"),
+                    F.col("severity_level").cast("double").alias("value"),
+                    severity_label().alias("label"),
+                    casualties.cast("long").alias("count"),
+                    F.col("damage_property_usd").alias("pct"),
+                    F.col("storm_event_id").cast("string").alias("term")))
+    return [std(ev, section="recent_events", metric="flood_event", user_story="US6", period_grain="day")]
+
+
 def causes_and_sources(fe: DataFrame, silver: dict) -> list:
     """Category breakdown (event type, flood cause), who reports floods, and source comparison."""
     out = []
@@ -442,6 +469,7 @@ def build_storytelling(spark, silver_dir: str, run_ts: datetime | None = None) -
     parts += severity_distribution(fe, al)
     parts += trends(fe)
     parts += county_history(fe)
+    parts += recent_events(fe)
     parts += causes_and_sources(fe, silver)
     parts += keywords(fe)
     rain_parts, cur = rainfall(gh, obs, run_ts)

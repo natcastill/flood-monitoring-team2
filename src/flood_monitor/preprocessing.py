@@ -12,6 +12,10 @@ experimentation finding, W3-n):
   de-duplication inside the batch and across batches, and schema enforcement.
 Every processor leaves its data-quality counters in df.attrs["dq"]; the Silver DAG stores
 them in the manifest and the Gold governance summary turns them into KPIs.
+Rows that cannot enter Silver (a required field is missing, the location is outside Texas, or
+the row breaks the Silver schema) are not silently dropped: each processor leaves them, with a
+quarantine_reason, in df.attrs["quarantine"], and the Silver DAG writes them to
+datalake_silver/_quarantine/ (final project: quarantine of rejected records).
 
 v0.3 (Workshop 3): METAR rainfall parsed from rawMessage (W3-1), sensor-maintenance flag
 (W3-2), encoding repair and domain stop words (W3-3, W3-4), event narrative separated from
@@ -26,6 +30,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pyarrow as pa
+import pyarrow.parquet as pq
 
 from flood_monitor.config import FLOOD_ALERT_EVENTS, TEXAS_STATIONS, TX_BBOX
 from flood_monitor.text import (clean, detect_language, had_encoding_problem, impact_terms, sentences,
@@ -47,6 +52,15 @@ def normalize_text(text: str) -> str:
 
 def record_hash(obj) -> str:
     return hashlib.sha256(json.dumps(obj, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def quarantine(store: list, df: pd.DataFrame, rejected_mask, reason: str) -> pd.DataFrame:
+    """Move the rows of df selected by rejected_mask to the quarantine list (with the reason)
+    and return the rows that stay. A rejected row is kept for review, never silently lost."""
+    rejected_mask = pd.Series(rejected_mask, index=df.index).fillna(True).astype(bool)
+    if rejected_mask.any():
+        store.append(df[rejected_mask].assign(quarantine_reason=reason))
+    return df[~rejected_mask].copy()
 
 
 def iqr_flag(values: pd.Series, k: float = 3.0, min_n: int = 10) -> pd.Series:
@@ -158,7 +172,9 @@ def process_nws_observations(raw_payload: dict, source_filename: str) -> pd.Data
 
     # 1. Types: UTC timestamps, float64 measurements
     df["ts_utc"] = pd.to_datetime(df["ts_utc"], utc=True, errors="coerce")
-    df = df.dropna(subset=["ts_utc", "station_id"])                    # required fields
+    q: list = []
+    df = quarantine(q, df, df[["ts_utc", "station_id"]].isna().any(axis=1),
+                    "missing required field (ts_utc, station_id)")    # required fields
     dq["dropped_required"] = dq["rows_raw"] - len(df)
     num = ["precip_1h_mm", "precip_3h_mm", "precip_6h_mm", "temperature_c", "relative_humidity_pct",
            "latitude", "longitude"]
@@ -205,7 +221,7 @@ def process_nws_observations(raw_payload: dict, source_filename: str) -> pd.Data
     valid_geo = (df["latitude"].between(TX_BBOX["min_lat"], TX_BBOX["max_lat"])
                  & df["longitude"].between(TX_BBOX["min_lon"], TX_BBOX["max_lon"]))
     dq["dropped_outside_texas"] = int((~valid_geo).sum())
-    df = df[valid_geo].copy()
+    df = quarantine(q, df, ~valid_geo, "location outside the Texas bounding box")
 
     # 7. De-duplication inside the batch by the natural key (station_id, ts_utc)
     n = len(df)
@@ -214,6 +230,7 @@ def process_nws_observations(raw_payload: dict, source_filename: str) -> pd.Data
               precip_key_absent=int((~df["has_precip_key"]).sum()))
     df = df.drop(columns=["metar_precip_mm", "has_precip_key"]).reset_index(drop=True)
     df.attrs["dq"] = dq
+    df.attrs["quarantine"] = q
     return df
 
 
@@ -293,12 +310,15 @@ def process_nws_alerts(raw_payload: dict, source_filename: str) -> pd.DataFrame:
     df["ends_utc"] = df["ends_utc"].fillna(df["expires_utc"])
     df["severity_level"] = df["severity_level"].astype("int8")
     n = len(df)
-    df = df.dropna(subset=["alert_id", "sent_utc"])
+    q: list = []
+    df = quarantine(q, df, df[["alert_id", "sent_utc"]].isna().any(axis=1),
+                    "missing required field (alert_id, sent_utc)")
     dq["dropped_required"] = n - len(df)
     n = len(df)
     df = df.drop_duplicates(subset=["alert_id"], keep="last").reset_index(drop=True)
     dq["batch_duplicates"] = n - len(df)
     df.attrs["dq"] = dq
+    df.attrs["quarantine"] = q
     return df
 
 
@@ -325,7 +345,9 @@ def process_ghcnd(raw_payload: dict, source_filename: str) -> pd.DataFrame:
     invalid = df["prcp_mm"].notna() & ~df["prcp_mm"].between(0, 1000)
     df.loc[invalid, "prcp_mm"] = np.nan
     dq = {"rows_raw": len(df), "out_of_range": int(invalid.sum())}
-    df = df.dropna(subset=["prcp_mm", "obs_date"])                          # no value to analyse
+    q: list = []
+    df = quarantine(q, df, df[["prcp_mm", "obs_date"]].isna().any(axis=1),
+                    "missing or invalid rainfall value or date")       # no value to analyse
     dq["dropped_required"] = dq["rows_raw"] - len(df)
     wet = df["prcp_mm"].where(df["prcp_mm"] > 0)
     df["is_outlier_iqr"] = wet.groupby(df["ghcn_station_id"]).transform(lambda s: iqr_flag(s)).astype(bool)
@@ -341,6 +363,7 @@ def process_ghcnd(raw_payload: dict, source_filename: str) -> pd.DataFrame:
     df = df.drop_duplicates(subset=["ghcn_station_id", "obs_date"], keep="last").reset_index(drop=True)
     dq["batch_duplicates"] = n - len(df)
     df.attrs["dq"] = dq
+    df.attrs["quarantine"] = q
     return df
 
 
@@ -413,12 +436,14 @@ def process_storm_events(raw_payload: dict, source_filename: str) -> pd.DataFram
     df["bronze_source_file"] = source_filename
     dq = {"rows_raw": len(df), "negative_duration": int(bad_duration.sum()),
           "encoding_repaired": int(df["encoding_repaired"].sum())}
-    df = df.dropna(subset=["begin_utc"])
+    q: list = []
+    df = quarantine(q, df, df["begin_utc"].isna(), "missing or unparseable begin date")
     dq["dropped_required"] = dq["rows_raw"] - len(df)
     n = len(df)
     df = df.drop_duplicates(subset=["storm_event_id"], keep="last").reset_index(drop=True)
     dq["batch_duplicates"] = n - len(df)
     df.attrs["dq"] = dq
+    df.attrs["quarantine"] = q
     return df
 
 
@@ -473,11 +498,14 @@ SCHEMAS = {
 }
 
 
-def enforce_schema(topic: str, df: pd.DataFrame) -> pa.Table:
-    """Fixed column order and Arrow types; rows missing a required field are dropped."""
+def enforce_schema(topic: str, df: pd.DataFrame, rejected: list | None = None) -> pa.Table:
+    """Fixed column order and Arrow types. Rows missing a required field are removed from the
+    table; when a list is given as `rejected`, they are appended to it for the quarantine."""
     spec = {**SCHEMAS[topic], **COMMON}
     required = [c for c, (_, req) in spec.items() if req]
-    df = df.dropna(subset=[c for c in required if c in df.columns])
+    present = [c for c in required if c in df.columns]
+    df = quarantine(rejected if rejected is not None else [], df, df[present].isna().any(axis=1),
+                    "breaks the Silver schema (required field is null)")
     missing = [c for c in spec if c not in df.columns]
     if missing:
         raise ValueError(f"{topic}: missing Silver columns {missing}")
@@ -521,3 +549,51 @@ def remember_in_registry(table: pa.Table, silver_dir: str, topic: str) -> None:
     new = table.select(["event_id", "record_hash"]).to_pandas()
     old = pd.read_parquet(reg) if reg.exists() else new.iloc[0:0]
     pd.concat([old, new]).drop_duplicates("event_id", keep="last").to_parquet(reg, index=False)
+
+
+# --------------------------------------------------------------------------- quarantine
+QUARANTINE_COLUMNS = [("topic", S), ("quarantine_reason", S), ("record_hash", S),
+                      ("bronze_source_file", S), ("quarantined_at_utc", pa.timestamp("us", tz="UTC")),
+                      ("record_json", S)]
+
+
+def quarantine_dir(silver_dir: str) -> Path:
+    return Path(silver_dir) / "_quarantine"
+
+
+def build_quarantine_table(topic: str, frames: list, now, bronze_file: str | None = None) -> pa.Table | None:
+    """One row per rejected record: why it was rejected, where it came from, and the whole record
+    as JSON (the columns differ per topic and per rejection point, so JSON keeps one schema)."""
+    frames = [f for f in frames if f is not None and len(f)]
+    if not frames:
+        return None
+    df = pd.concat(frames, ignore_index=True, sort=False)
+    payload = df.drop(columns=["quarantine_reason"])
+    as_json = [json.dumps({k: v for k, v in rec.items() if not (isinstance(v, float) and np.isnan(v))},
+                          default=str, ensure_ascii=False)
+               for rec in payload.to_dict(orient="records")]
+    hashes = (df["record_hash"].astype(object).where(df["record_hash"].notna(), None)
+              if "record_hash" in df.columns else pd.Series([None] * len(df)))
+    hashes = [h if h is not None else hashlib.sha256(j.encode()).hexdigest() for h, j in zip(hashes, as_json)]
+    src = (df["bronze_source_file"].astype(object).where(df["bronze_source_file"].notna(), None).tolist()
+           if "bronze_source_file" in df.columns else [None] * len(df))
+    src = [x if x is not None else bronze_file for x in src]
+    cols = {"topic": [topic] * len(df), "quarantine_reason": df["quarantine_reason"].tolist(),
+            "record_hash": hashes, "bronze_source_file": src,
+            "quarantined_at_utc": [now] * len(df), "record_json": as_json}
+    schema = pa.schema([pa.field(c, t) for c, t in QUARANTINE_COLUMNS])
+    return pa.Table.from_pydict(cols, schema=schema)
+
+
+def drop_already_quarantined(table: pa.Table, silver_dir: str) -> pa.Table:
+    """A record rejected again by a later run (e.g. the 30-day GHCN window) is stored only once."""
+    known = set()
+    for f in sorted(quarantine_dir(silver_dir).glob("*.parquet")):
+        known.update(pq.read_table(f, columns=["topic", "record_hash", "quarantine_reason"]).to_pandas()
+                     .apply(lambda r: (r.topic, r.record_hash, r.quarantine_reason), axis=1))
+    if not known:
+        return table
+    df = table.to_pandas()
+    keep = [(t, h, r) not in known for t, h, r in zip(df["topic"], df["record_hash"], df["quarantine_reason"])]
+    return table.filter(pa.array(keep))
+

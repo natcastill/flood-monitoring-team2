@@ -73,6 +73,10 @@ def gov_summary_cards(df: pd.DataFrame) -> dict:
         "duplicate_after": _ratio(allg[allg["kpi_name"] == "duplicate_rate_after_dedup"]),
         "schema_records": _ratio(allg[allg["kpi_name"] == "schema_compliance_records"]),
         "schema_files": _ratio(allg[allg["kpi_name"] == "schema_compliance_files"]),
+        "quarantined": int(allg.loc[allg["kpi_name"] == "records_quarantined", "value"].sum()),
+        "quarantine_by_topic": (allg[(allg["kpi_name"] == "records_quarantined") & (allg["value"] > 0)]
+                                .groupby("topic")["value"].sum().astype(int).to_dict()),
+        "quarantine_tracked": bool((allg["kpi_name"] == "quarantine_rate").any()),
         "ok": int(status.get("ok", 0)), "warn": int(status.get("warn", 0)),
         "fail": int(status.get("fail", 0)), "info": int(status.get("info", 0)), "graded": graded,
     }
@@ -189,6 +193,30 @@ def st_source_comparison(df: pd.DataFrame) -> pd.DataFrame:
 def st_top_counties(df: pd.DataFrame, n: int = 10) -> pd.DataFrame:
     d = df[(df["section"] == "county_history") & (df["metric"] == "floods_per_year")]
     return d.nsmallest(n, "rank")[["county", "value", "count", "rank"]].sort_values("rank", ascending=False)
+
+
+def st_recent_events(df: pd.DataFrame) -> pd.DataFrame:
+    """Final project map: flood reports of the last 12 months of Storm Events, one row per event."""
+    d = df[df["section"] == "recent_events"].copy()
+    d = d.rename(columns={"period_start": "date", "category": "event_type", "value": "severity",
+                          "label": "severity_name", "count": "casualties", "pct": "damage_usd",
+                          "term": "event_id"})
+    d["date"] = pd.to_datetime(d["date"])
+    return d[["date", "county", "event_type", "severity", "severity_name", "casualties", "damage_usd",
+              "event_id", "latitude", "longitude"]].sort_values("date").reset_index(drop=True)
+
+
+def st_county_map(df: pd.DataFrame) -> pd.DataFrame:
+    """Floods per year and total events per county since 2010, with the county's mean location."""
+    d = df[(df["section"] == "county_history") & (df["metric"] == "floods_per_year")
+           & df["latitude"].notna()]
+    return d[["county", "value", "count", "rank", "latitude", "longitude"]].reset_index(drop=True)
+
+
+def st_station_points(df: pd.DataFrame) -> pd.DataFrame:
+    """The five paired stations with their Flood Risk Index level and location."""
+    d = df[(df["section"] == "flood_risk_index") & (df["metric"] == "fri_score") & df["latitude"].notna()]
+    return d[["county", "station_id", "label", "value", "latitude", "longitude"]].reset_index(drop=True)
 
 
 def st_flood_risk(df: pd.DataFrame) -> pd.DataFrame:

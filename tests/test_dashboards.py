@@ -20,6 +20,7 @@ def test_governance_cards_are_computed_from_gold():
     assert c["graded"] == c["ok"] + c["warn"] + c["fail"]
     assert c["ok"] == int((df["status"] == "ok").sum())
     assert 0 <= c["duplicate_after"] <= c["duplicate_before"] <= 100
+    assert c["quarantined"] >= 0 and isinstance(c["quarantine_by_topic"], dict)
 
 
 def test_governance_app_layout_and_figures():
@@ -40,3 +41,9 @@ def test_storytelling_app_layout_and_figures():
     t = dl.st_trend_monthly(df)
     assert s.fig_volume(t).data and s.fig_trend(t).data
     assert s.fig_keywords(df, "top_unigrams").data
+    # final project: map of recent events (both modes) with the five stations of the index
+    for mode in ("recent", "county"):
+        fig = s.fig_map(df, mode)
+        assert fig.data and fig.data[-1].name == "Flood Risk Index today" and len(fig.data[-1].lat) == 5
+    assert s.recent_summary(df) is not None
+

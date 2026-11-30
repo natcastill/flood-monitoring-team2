@@ -45,7 +45,7 @@ def test_governance_summary(lake, spark):
     df = pq.read_table(out).to_pandas()
     assert {"null_rate", "duplicate_rate_after_dedup", "schema_compliance_files", "outlier_rate",
             "text_length_words", "ingestion_frequency_compliance", "ingestion_lag_hours",
-            "record_lag_hours"} <= set(df["kpi_name"])
+            "record_lag_hours", "quarantine_rate"} <= set(df["kpi_name"])
     files = df[df["kpi_name"] == "schema_compliance_files"]
     assert (files["value"] == 100).all()
 
@@ -58,5 +58,8 @@ def test_storytelling_summary(lake, spark):
                                str(gold / "storytelling_20261117_000000.parquet"))
     df = pq.read_table(out).to_pandas()
     assert {"headline", "keywords", "county_history", "current_rainfall", "flood_risk_index",
-            "narrative"} <= set(df["section"])
+            "recent_events", "narrative"} <= set(df["section"])
+    ev = df[df["section"] == "recent_events"]
+    assert ev[["latitude", "longitude", "period_start"]].notna().all().all()
+    assert ev["label"].isin(["minor", "moderate", "severe"]).all()
     assert df.loc[df["section"] == "flood_risk_index", "label"].isin(["LOW", "MEDIUM", "HIGH"]).all()

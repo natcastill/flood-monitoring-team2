@@ -23,9 +23,10 @@ from plotly.subplots import make_subplots
 
 from . import components as ui
 from . import theme
-from .data_loader import (latest_gold_file, load_storytelling, st_alerts, st_current_rainfall, st_flood_risk,
-                          st_headline, st_keywords, st_narrative, st_severity_distribution, st_source_comparison,
-                          st_top_counties, st_trend_monthly)
+from .data_loader import (latest_gold_file, load_storytelling, st_alerts, st_county_map, st_current_rainfall,
+                          st_flood_risk, st_headline, st_keywords, st_narrative, st_recent_events,
+                          st_severity_distribution, st_source_comparison, st_station_points, st_top_counties,
+                          st_trend_monthly)
 
 SOURCE = "datalake_gold/storytelling_*.parquet (Gold layer) · NOAA Storm Events, NWS, GHCN-Daily"
 STATION_PLACE = {"KIAH": "Houston", "KAUS": "Austin", "KSAT": "San Antonio", "KDFW": "Dallas-Fort Worth",
@@ -35,6 +36,9 @@ app = dash.Dash(__name__, title="Flood Monitoring · Storytelling Dashboard", up
                 suppress_callback_exceptions=True)  # Bootstrap (Flatly) served from dashboard/assets/
 app.index_string = ui.INDEX_STRING
 CFG = {"displaylogo": False}
+# Map outlines served from dashboard/assets/topojson/ (sane-topojson, MIT), so the map does not
+# depend on the plotly CDN.
+MAP_CFG = {**CFG, "topojsonURL": "/assets/topojson/"}
 
 
 # ---------------------------------------------------------------------------
@@ -108,6 +112,87 @@ def alerts_panel(df) -> html.Div:
 # ---------------------------------------------------------------------------
 # History charts (US6)
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Map (final project: recent events and geographic analysis)
+# ---------------------------------------------------------------------------
+TX_LAT, TX_LON = [25.6, 36.7], [-106.8, -93.3]
+
+
+def fig_map(df, mode: str = "recent") -> go.Figure:
+    """Recent flood reports (or all reports per county) on a map of Texas, with the five stations
+    of the Flood Risk Index colored by their current level."""
+    fig = go.Figure()
+    if mode == "recent":
+        ev = st_recent_events(df)
+        for name in ("minor", "moderate", "severe"):
+            d = ev[ev["severity_name"] == name]
+            if d.empty:
+                continue
+            fig.add_trace(go.Scattergeo(
+                lat=d["latitude"], lon=d["longitude"], mode="markers", name=f"{name} report",
+                marker=dict(size=7 + 3 * d["severity"].fillna(0), color=theme.SEVERITY_COLORS[name],
+                            opacity=0.75, line=dict(width=0.5, color="white")),
+                customdata=list(zip(d["county"], d["date"].dt.strftime("%Y-%m-%d"), d["event_type"],
+                                    d["casualties"].fillna(0), d["damage_usd"].fillna(0))),
+                hovertemplate="<b>%{customdata[0]} County</b> · %{customdata[1]}<br>%{customdata[2]} ("
+                              + name + ")<br>deaths + injuries: %{customdata[3]:.0f} · damage: "
+                                       "$%{customdata[4]:,.0f}<extra></extra>"))
+    else:
+        c = st_county_map(df)
+        fig.add_trace(go.Scattergeo(
+            lat=c["latitude"], lon=c["longitude"], mode="markers", name="floods per year (county)",
+            marker=dict(size=(c["value"].clip(lower=0) ** 0.5) * 7 + 3, color=theme.BLUE, opacity=0.55,
+                        line=dict(width=0.5, color="white")),
+            customdata=list(zip(c["county"], c["value"], c["count"])),
+            hovertemplate="<b>%{customdata[0]} County</b><br>%{customdata[1]:.1f} floods per year "
+                          "(%{customdata[2]:,.0f} since 2010)<extra></extra>"))
+    st = st_station_points(df)
+    if not st.empty:
+        fig.add_trace(go.Scattergeo(
+            lat=st["latitude"], lon=st["longitude"], mode="markers+text", name="Flood Risk Index today",
+            text=[f"{STATION_PLACE.get(s, s)}: {lab}" for s, lab in zip(st["station_id"], st["label"])],
+            textposition="top center", textfont=dict(size=11, color=theme.DARK),
+            marker=dict(symbol="diamond", size=15, color=[theme.FRI_COLORS.get(l, theme.GREY) for l in st["label"]],
+                        line=dict(width=1.5, color=theme.DARK)),
+            hovertemplate="<b>%{text}</b><extra></extra>"))
+    # scope "north america" + Mercator: the "usa" scope forces the Albers USA projection, which
+    # cannot be cut to one state; state borders come from showsubunits
+    fig.update_geos(scope="north america", projection_type="mercator", resolution=50, showland=True,
+                    landcolor="#F2F2F2", showlakes=False, showsubunits=True, subunitcolor="#9A9A9A",
+                    countrycolor="#9A9A9A", lataxis_range=TX_LAT, lonaxis_range=TX_LON,
+                    bgcolor="rgba(0,0,0,0)")
+    fig.update_layout(**{**theme.CHART_LAYOUT, "margin": dict(l=0, r=0, t=10, b=0)}, height=560,
+                      legend=dict(orientation="h", y=-0.02, x=0, font=dict(size=12)))
+    return fig
+
+
+def recent_summary(df) -> html.Div:
+    """Side panel of the map: what happened in the last 12 months of reports."""
+    ev = st_recent_events(df)
+    if ev.empty:
+        return html.Div("No recent flood reports with coordinates.", style={**theme.CARD_STYLE, "padding": "16px"})
+    top = ev.groupby("county").size().sort_values(ascending=False).head(5)
+    first, last = ev["date"].min(), ev["date"].max()
+    line = lambda k, v, c=theme.DARK: html.Div([html.Span(k, style={"color": theme.GREY}),
+                                               html.Span(v, style={"fontWeight": 700, "color": c, "float": "right"})],
+                                              style={"fontSize": "14px", "padding": "5px 0",
+                                                     "borderBottom": "1px solid #EEE"})
+    return html.Div([
+        html.H5("Last 12 months of reports", style={"marginBottom": "2px"}),
+        html.P(f"{first:%d %b %Y} – {last:%d %b %Y} (Storm Events is published with a delay of months)",
+               style={"color": theme.GREY, "fontSize": "12.5px"}),
+        line("Flood reports", f"{len(ev):,}", theme.BLUE),
+        line("Severe reports", f"{int((ev['severity_name'] == 'severe').sum()):,}", theme.VERMILLION),
+        line("Deaths + injuries", f"{int(ev['casualties'].fillna(0).sum()):,}", theme.VERMILLION),
+        line("Property damage", f"${ev['damage_usd'].fillna(0).sum() / 1e6:,.1f} million", theme.GREEN),
+        line("Counties with reports", f"{ev['county'].nunique():,} of 254"),
+        html.H6("Most reports", style={"marginTop": "14px", "fontSize": "13px"}),
+        *[line(f"{c} County", f"{n}") for c, n in top.items()],
+        html.P("Diamonds = the five stations of the Flood Risk Index, colored by today's level.",
+               style={"color": theme.GREY, "fontSize": "12px", "marginTop": "12px"}),
+    ], style={**theme.CARD_STYLE, "padding": "16px 20px", "height": "100%", "background": "white"})
+
+
 def fig_severity(df) -> go.Figure:
     d = st_severity_distribution(df)
     fig = go.Figure(go.Pie(labels=[c.capitalize() for c in d["category"]], values=d["count"], hole=0.55, sort=False,
@@ -249,6 +334,24 @@ def serve_layout():
                                   dcc.Graph(figure=fig_rain_percentile(df), config=CFG), SOURCE), "col-lg-8"),
                 col(alerts_panel(df), "col-lg-4"),
             ]),
+            # 2b. where (final project: map of recent events, geographic analysis)
+            ui.section_title("Where did it flood recently?",
+                             "Flood reports of the last 12 months on the map, or all reports since 2010 per "
+                             "county; diamonds = Flood Risk Index today (US4, US6)."),
+            row([
+                col(ui.chart_card("Flood reports on the map",
+                                  "Color = severity (green minor, amber moderate, red severe). Hover a point for "
+                                  "the date, type and impact.",
+                                  dcc.Graph(id="chart-map", config=MAP_CFG), SOURCE,
+                                  controls=dcc.RadioItems(id="map-mode", inline=True, value="recent",
+                                                          options=[{"label": " last 12 months of reports ",
+                                                                    "value": "recent"},
+                                                                   {"label": " all reports since 2010, per county",
+                                                                    "value": "county"}],
+                                                          inputStyle={"marginRight": "4px", "marginLeft": "10px"})),
+                    "col-lg-8"),
+                col(recent_summary(df), "col-lg-4"),
+            ]),
             # 3. history (US6)
             ui.section_title("Texas floods since 2010",
                              "Every flood report of NOAA Storm Events for Texas, 2010-2026."),
@@ -313,6 +416,12 @@ def _update_time_charts(year_range, gold_file):
     t = st_trend_monthly(df)
     t = t[t["period_start"].dt.year.between(year_range[0], year_range[1])]
     return fig_volume(t), fig_trend(t)
+
+
+@app.callback(Output("chart-map", "figure"), Input("map-mode", "value"), State("gold-file", "data"))
+def _update_map(mode, gold_file):
+    df, _, _ = load_storytelling(gold_file)
+    return fig_map(df, mode)
 
 
 @app.callback(Output("chart-keywords", "figure"), Input("kw-kind", "value"), State("gold-file", "data"))
